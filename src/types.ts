@@ -167,6 +167,12 @@ export interface Property {
   updatedAt: string;
 }
 
+export interface RegisteredPayee {
+  id: string;
+  name: string; // 相手先名 (例: "〇〇司法書士事務所", "△△測量設計")
+  defaultCostType?: string; // 連動する費用の種類 (任意: 例 "登記費用", "測量費用" など)
+}
+
 export interface CompanyInfo {
   name: string; // 会社名・商号 (例: 株式会社〇〇不動産)
   representative?: string; // 代表者名
@@ -176,6 +182,7 @@ export interface CompanyInfo {
   taxOffice?: string; // 所轄税務署
   advisorTaxAccountant?: string; // 担当税理士・会計事務所名
   notes?: string; // 備考・特記事項
+  registeredPayees?: RegisteredPayee[]; // 仕入付随費用の登録済み相手先マスタ
 }
 
 export interface FiscalYear {

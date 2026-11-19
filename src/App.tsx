@@ -686,6 +686,8 @@ export default function App() {
         currentFY={currentFY}
         existingProperties={properties}
         initialTab={formInitialTab}
+        companyInfo={companyInfo}
+        onSaveCompanyInfo={handleSaveCompanyInfo}
       />
 
       {/* Property Detail & Profit/Loss Sheet Modal */}

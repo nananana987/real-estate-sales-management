@@ -842,7 +842,7 @@ export const SoldPropertiesView: React.FC<SoldPropertiesViewProps> = ({
                                         >
                                           <span className="text-slate-700 truncate">
                                             #{pIdx + 1} {pRec.label ? `[${pRec.label}] ` : ''}{pRec.sellerName || '売主未設定'}
-                                            {pRec.purchaseSettlementDate ? ` (${pRec.purchaseSettlementDate})` : ''}
+                                            {pRec.settlementDate ? ` (${pRec.settlementDate})` : ''}
                                           </span>
                                           <span className="font-mono font-semibold text-slate-800 ml-2 shrink-0">
                                             {formatCurrency(recSub)}

@@ -24,6 +24,8 @@ import {
   PurchaseRecord,
   FiscalYear,
   AttachmentFile,
+  CompanyInfo,
+  RegisteredPayee,
 } from '../types';
 import {
   formatCurrency,
@@ -45,6 +47,8 @@ interface PropertyFormModalProps {
   currentFY: FiscalYear;
   existingProperties?: Property[];
   initialTab?: 'purchase' | 'incidental' | 'sales' | 'calculator';
+  companyInfo?: CompanyInfo;
+  onSaveCompanyInfo?: (company: CompanyInfo) => void;
 }
 
 const LAND_CATEGORIES: string[] = [
@@ -83,6 +87,8 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
   currentFY,
   existingProperties = [],
   initialTab,
+  companyInfo,
+  onSaveCompanyInfo,
 }) => {
   const [activeTab, setActiveTab] = useState<'purchase' | 'incidental' | 'sales' | 'calculator'>(
     initialTab || 'purchase'
@@ -117,6 +123,11 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
   const [newCostAmount, setNewCostAmount] = useState<string>('');
   const [newCostMemo, setNewCostMemo] = useState('');
   const [newCostAttachments, setNewCostAttachments] = useState<AttachmentFile[]>([]);
+
+  // 仕入付随費用の相手先マスタ登録・管理用ステート
+  const [isPayeeManagerOpen, setIsPayeeManagerOpen] = useState(false);
+  const [payeeInputName, setPayeeInputName] = useState('');
+  const [payeeInputCostType, setPayeeInputCostType] = useState('');
 
   // Sales Records List
   const [sales, setSales] = useState<SaleRecord[]>([]);
@@ -506,6 +517,61 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
       handleCancelEditIncidentalCost();
     }
     setIncidentalCosts(incidentalCosts.filter(c => c.id !== id));
+  };
+
+  // --- 仕入付随費用: 相手先マスタ登録・削除ヘルパー ---
+  const registeredPayees: RegisteredPayee[] = companyInfo?.registeredPayees || [];
+
+  // 過去の物件および現在編集中の物件に入力された相手先履歴（重複除外）
+  const historyPayees: string[] = Array.from(
+    new Set(
+      [
+        ...existingProperties.flatMap(p => p.incidentalCosts || []).map(c => (c.payee || '').trim()),
+        ...incidentalCosts.map(c => (c.payee || '').trim()),
+      ].filter(Boolean)
+    )
+  );
+
+  // 未登録の過去入力相手先
+  const unregisteredHistoryPayees = historyPayees.filter(
+    hp => !registeredPayees.some(rp => rp.name === hp)
+  );
+
+  const handleRegisterPayee = (nameToRegister: string, defaultCostType?: string) => {
+    const trimmed = (nameToRegister || '').trim();
+    if (!trimmed || !companyInfo || !onSaveCompanyInfo) return;
+
+    const exists = registeredPayees.some(p => p.name === trimmed);
+    let updatedList: RegisteredPayee[];
+    if (exists) {
+      updatedList = registeredPayees.map(p =>
+        p.name === trimmed
+          ? { ...p, defaultCostType: defaultCostType !== undefined ? defaultCostType : p.defaultCostType }
+          : p
+      );
+    } else {
+      updatedList = [
+        ...registeredPayees,
+        {
+          id: 'payee-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+          name: trimmed,
+          defaultCostType: defaultCostType ? defaultCostType.trim() : undefined,
+        },
+      ];
+    }
+
+    onSaveCompanyInfo({
+      ...companyInfo,
+      registeredPayees: updatedList,
+    });
+  };
+
+  const handleDeleteRegisteredPayee = (id: string) => {
+    if (!companyInfo || !onSaveCompanyInfo) return;
+    onSaveCompanyInfo({
+      ...companyInfo,
+      registeredPayees: registeredPayees.filter(p => p.id !== id),
+    });
   };
 
   // Add or Update Sale Record
@@ -1779,16 +1845,119 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-0.5">
-                      相手先 (支払先)
-                    </label>
-                    <input
-                      type="text"
-                      value={newCostPayee}
-                      onChange={e => setNewCostPayee(e.target.value)}
-                      placeholder="例: 大和土木開発株式会社"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded focus:outline-hidden focus:ring-1 focus:ring-blue-500"
-                    />
+                    <div className="flex items-center justify-between mb-0.5 gap-1">
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        相手先 (支払先)
+                      </label>
+                      <div className="flex items-center space-x-1">
+                        {newCostPayee.trim() &&
+                          onSaveCompanyInfo &&
+                          !registeredPayees.some(rp => rp.name === newCostPayee.trim()) && (
+                            <button
+                              type="button"
+                              onClick={() => handleRegisterPayee(newCostPayee.trim(), newCostType)}
+                              className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold cursor-pointer transition-colors"
+                              title={`「${newCostPayee.trim()}」をよく使う相手先として登録します`}
+                            >
+                              ＋この相手先を登録
+                            </button>
+                          )}
+                        {onSaveCompanyInfo && (
+                          <button
+                            type="button"
+                            onClick={() => setIsPayeeManagerOpen(prev => !prev)}
+                            className={`text-[10px] px-1.5 py-0.2 rounded border font-semibold cursor-pointer transition-colors ${
+                              isPayeeManagerOpen
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                            }`}
+                            title="よく使う相手先（司法書士・測量士・造成業者など）の登録・削除を行います"
+                          >
+                            相手先登録・管理 ({registeredPayees.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        list="incidental-payee-suggestions"
+                        value={newCostPayee}
+                        onChange={e => setNewCostPayee(e.target.value)}
+                        placeholder="例: 〇〇司法書士事務所 / 大和土木開発株式会社"
+                        className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-200 rounded focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+                      />
+                      <datalist id="incidental-payee-suggestions">
+                        {registeredPayees.map(rp => (
+                          <option
+                            key={rp.id}
+                            value={rp.name}
+                            label={rp.defaultCostType ? `${rp.name} (${rp.defaultCostType})` : rp.name}
+                          />
+                        ))}
+                        {unregisteredHistoryPayees.map(hp => (
+                          <option key={hp} value={hp} />
+                        ))}
+                      </datalist>
+                    </div>
+
+                    {/* 登録済み相手先のクイック選択タグ */}
+                    {registeredPayees.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        <span className="text-[10px] text-slate-400">登録済:</span>
+                        {registeredPayees.map(rp => (
+                          <button
+                            key={rp.id}
+                            type="button"
+                            onClick={() => {
+                              setNewCostPayee(rp.name);
+                              if (rp.defaultCostType) {
+                                setNewCostType(rp.defaultCostType);
+                              }
+                            }}
+                            className={`text-[10px] px-1.5 py-0.5 rounded transition-colors cursor-pointer border ${
+                              newCostPayee === rp.name
+                                ? 'bg-indigo-100 text-indigo-900 border-indigo-300 font-bold'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50/60 hover:border-indigo-200'
+                            }`}
+                            title={
+                              rp.defaultCostType
+                                ? `クリックで相手先「${rp.name}」と費用の種類「${rp.defaultCostType}」を自動セット`
+                                : `クリックで相手先「${rp.name}」をセット`
+                            }
+                          >
+                            {rp.name}
+                            {rp.defaultCostType ? (
+                              <span className="ml-0.5 text-[9px] text-slate-400">
+                                ({rp.defaultCostType})
+                              </span>
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    ) : unregisteredHistoryPayees.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                        <span className="text-[10px] text-slate-400">過去履歴:</span>
+                        {unregisteredHistoryPayees.slice(0, 6).map(hp => (
+                          <button
+                            key={hp}
+                            type="button"
+                            onClick={() => setNewCostPayee(hp)}
+                            className={`text-[10px] px-1.5 py-0.5 rounded transition-colors cursor-pointer border ${
+                              newCostPayee === hp
+                                ? 'bg-blue-100 text-blue-800 border-blue-300 font-bold'
+                                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {hp}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[10px] text-slate-400 mt-1">
+                        ※よく使う司法書士・業者等は「相手先登録・管理」または入力後の「＋この相手先を登録」でワンクリック呼び出しできます
+                      </p>
+                    )}
                   </div>
 
                   <div>
@@ -1904,6 +2073,172 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {/* 相手先（支払先）マスタ登録・管理パネル */}
+                  {isPayeeManagerOpen && onSaveCompanyInfo && (
+                    <div className="md:col-span-4 bg-indigo-50/50 border border-indigo-200 rounded-lg p-3 space-y-2.5">
+                      <div className="flex items-center justify-between border-b border-indigo-100 pb-1.5">
+                        <div className="text-xs font-bold text-indigo-950 flex items-center space-x-1.5">
+                          <span>よく使う相手先（司法書士・土地家屋調査士・造成業者・仲介業者など）の登録・管理</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setIsPayeeManagerOpen(false)}
+                          className="text-[11px] text-slate-500 hover:text-slate-800 font-bold cursor-pointer"
+                        >
+                          ✕ 閉じる
+                        </button>
+                      </div>
+
+                      {/* 新規相手先の追加行 */}
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                        <div className="sm:col-span-5">
+                          <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                            登録する相手先名 (支払先)
+                          </label>
+                          <input
+                            type="text"
+                            value={payeeInputName}
+                            onChange={e => setPayeeInputName(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                if (payeeInputName.trim()) {
+                                  handleRegisterPayee(payeeInputName, payeeInputCostType);
+                                  setPayeeInputName('');
+                                  setPayeeInputCostType('');
+                                }
+                              }
+                            }}
+                            placeholder="例: 〇〇司法書士事務所"
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div className="sm:col-span-4">
+                          <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
+                            連動する費用の種類 (任意・選択時に自動セット)
+                          </label>
+                          <input
+                            type="text"
+                            list="incidental-cost-suggestions"
+                            value={payeeInputCostType}
+                            onChange={e => setPayeeInputCostType(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                if (payeeInputName.trim()) {
+                                  handleRegisterPayee(payeeInputName, payeeInputCostType);
+                                  setPayeeInputName('');
+                                  setPayeeInputCostType('');
+                                }
+                              }
+                            }}
+                            placeholder="例: 登記費用 (空欄でも可)"
+                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!payeeInputName.trim()) {
+                                alert('登録する相手先名を入力してください');
+                                return;
+                              }
+                              handleRegisterPayee(payeeInputName, payeeInputCostType);
+                              setPayeeInputName('');
+                              setPayeeInputCostType('');
+                            }}
+                            className="w-full py-1.5 px-3 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-2xs transition-colors flex items-center justify-center space-x-1 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>相手先を登録</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* 登録済み相手先リスト */}
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-bold text-slate-700">
+                          登録済み相手先一覧 ({registeredPayees.length}件)
+                          <span className="ml-2 text-[10px] font-normal text-slate-500">
+                            ※名前をクリックすると相手先欄に入力されます
+                          </span>
+                        </div>
+                        {registeredPayees.length === 0 ? (
+                          <div className="text-[11px] text-slate-500 bg-white/80 p-2.5 rounded border border-indigo-100">
+                            まだ相手先が登録されていません。上の入力欄から追加するか、下の過去履歴からワンクリックで登録できます。
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {registeredPayees.map(rp => (
+                              <div
+                                key={rp.id}
+                                className="inline-flex items-center bg-white border border-indigo-200 rounded-md px-2 py-1 text-xs shadow-2xs"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setNewCostPayee(rp.name);
+                                    if (rp.defaultCostType) {
+                                      setNewCostType(rp.defaultCostType);
+                                    }
+                                  }}
+                                  className="font-bold text-slate-800 hover:text-indigo-700 cursor-pointer text-left"
+                                  title="クリックしてフォームにセット"
+                                >
+                                  {rp.name}
+                                  {rp.defaultCostType && (
+                                    <span className="ml-1 px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 text-[10px] font-semibold">
+                                      {rp.defaultCostType}
+                                    </span>
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRegisteredPayee(rp.id)}
+                                  className="ml-2 text-slate-400 hover:text-red-600 cursor-pointer p-0.5"
+                                  title={`「${rp.name}」を登録リストから削除`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 過去に入力した相手先からワンクリック登録 */}
+                      {unregisteredHistoryPayees.length > 0 && (
+                        <div className="pt-1.5 border-t border-indigo-100 space-y-1">
+                          <div className="text-[10px] font-bold text-slate-600">
+                            過去の付随費用に入力済みの相手先からワンクリック登録:
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {unregisteredHistoryPayees.map(hp => {
+                              // その相手先で最もよく使われている費用の種類を推定
+                              const matchedCost = [
+                                ...existingProperties.flatMap(p => p.incidentalCosts || []),
+                                ...incidentalCosts,
+                              ].find(c => (c.payee || '').trim() === hp && c.costType);
+                              return (
+                                <button
+                                  key={hp}
+                                  type="button"
+                                  onClick={() => handleRegisterPayee(hp, matchedCost?.costType)}
+                                  className="text-[10px] px-2 py-0.5 rounded bg-white hover:bg-emerald-50 text-slate-700 hover:text-emerald-800 border border-slate-300 hover:border-emerald-300 cursor-pointer transition-colors"
+                                  title={`「${hp}」を登録済み相手リストに追加`}
+                                >
+                                  ＋ {hp}
+                                  {matchedCost?.costType ? ` (${matchedCost.costType})` : ''}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* 仕入付随費用の請求書・領収書・見積書添付エリア */}
                   <div className="md:col-span-4 pt-1">
