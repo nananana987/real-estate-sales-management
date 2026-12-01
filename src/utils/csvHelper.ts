@@ -1340,13 +1340,32 @@ export function applySalesToProperties(
 }
 
 /**
- * CSVテキストの自動種別判定 (物件 or 付随費用 or 売上)
+ * CSVテキストの自動種別判定 (会計元帳 or 物件 or 付随費用 or 売上)
  */
 export function detectCsvType(
   csvText: string
-): 'properties' | 'incidental_costs' | 'sales' {
+): 'properties' | 'incidental_costs' | 'sales' | 'accounting_ledger' {
   const rawRows = parseCsvRows(csvText);
   if (rawRows.length === 0) return 'properties';
+
+  // 先頭6行以内で会計ソフト元帳CSVのヘッダー特徴を検知
+  const inspectLimit = Math.min(rawRows.length, 6);
+  for (let i = 0; i < inspectLimit; i++) {
+    const rowJoined = rawRows[i]
+      .join(',')
+      .replace(/[Ａ-Ｚａ-ｚ０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xfee0))
+      .toLowerCase();
+    const hasSummary = rowJoined.includes('摘要');
+    const hasDate = rowJoined.includes('伝票日付') || rowJoined.includes('日付') || rowJoined.includes('年月日');
+    const hasLedgerCols =
+      rowJoined.includes('借方') ||
+      rowJoined.includes('貸方') ||
+      rowJoined.includes('相手科目') ||
+      rowJoined.includes('差引金額');
+    if (hasSummary && hasDate && hasLedgerCols) {
+      return 'accounting_ledger';
+    }
+  }
 
   const firstRowStr = rawRows[0].join(',').toLowerCase();
   if (
@@ -1374,4 +1393,5 @@ export function detectCsvType(
 
   return 'properties';
 }
+
 

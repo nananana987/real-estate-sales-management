@@ -730,6 +730,8 @@ export default function App() {
         onImport={handleImportCsv}
         existingProperties={properties}
         currentFY={currentFY}
+        companyInfo={companyInfo}
+        onSaveCompanyInfo={handleSaveCompanyInfo}
       />
 
       {/* PC Local File Manager Modal (File System Access & Backups) */}
