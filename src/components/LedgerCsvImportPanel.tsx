@@ -7,14 +7,17 @@ import {
   Sparkles,
   CopyCheck,
   UserPlus,
+  Calculator,
+  RotateCcw,
 } from 'lucide-react';
 import { Property, CompanyInfo, RegisteredPayee } from '../types';
 import {
   ParsedLedgerRow,
   LedgerNewPropertyGroup,
   LedgerEntryKind,
+  getEffectiveProrateBasis,
 } from '../utils/ledgerCsvHelper';
-import { formatCurrency } from '../utils/calculations';
+import { formatCurrency, prorateFixedAssetTaxByPrice } from '../utils/calculations';
 
 interface LedgerCsvImportPanelProps {
   rows: ParsedLedgerRow[];
@@ -55,6 +58,7 @@ const ENTRY_KIND_LABELS: Record<LedgerEntryKind, string> = {
   purchase_building: '建物仕入本体(税込)',
   fixed_asset_tax_land: '固都税精算金(土地)',
   fixed_asset_tax_building: '固都税精算金(建物)',
+  fixed_asset_tax_prorate: '固都税精算金(契約金額按分)',
   incidental_cost: '仕入付随費用',
   skip: '取込対象外(スキップ)',
 };
@@ -569,6 +573,8 @@ export const LedgerCsvImportPanel: React.FC<LedgerCsvImportPanelProps> = ({
                     className={`w-full px-2 py-1 text-xs font-bold rounded border focus:outline-hidden focus:ring-1 focus:ring-blue-500 ${
                       row.entryKind === 'incidental_cost'
                         ? 'bg-amber-50/70 border-amber-300 text-amber-900'
+                        : row.entryKind === 'fixed_asset_tax_prorate'
+                        ? 'bg-indigo-50/80 border-indigo-300 text-indigo-900'
                         : row.entryKind === 'skip'
                         ? 'bg-slate-100 border-slate-300 text-slate-500'
                         : 'bg-blue-50/60 border-blue-300 text-blue-900'
@@ -580,6 +586,21 @@ export const LedgerCsvImportPanel: React.FC<LedgerCsvImportPanelProps> = ({
                       </option>
                     ))}
                   </select>
+
+                  {(row.entryKind === 'fixed_asset_tax_land' ||
+                    row.entryKind === 'fixed_asset_tax_building') &&
+                    !isSkipped && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateRow(row.id, { entryKind: 'fixed_asset_tax_prorate' })
+                        }
+                        className="inline-flex items-center space-x-1 text-[10px] px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold cursor-pointer transition-colors"
+                      >
+                        <Calculator className="w-3 h-3" />
+                        <span>土地・建物の契約金額で按分する</span>
+                      </button>
+                    )}
 
                   {row.entryKind === 'incidental_cost' && (
                     <div className="space-y-1 pt-0.5">
@@ -765,6 +786,125 @@ export const LedgerCsvImportPanel: React.FC<LedgerCsvImportPanelProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* 固定資産税精算金の土地・建物契約金額按分パネル */}
+              {row.entryKind === 'fixed_asset_tax_prorate' && !isSkipped && (() => {
+                const basis = getEffectiveProrateBasis(row, rows, existingProperties);
+                const hasBase = basis.landBase + basis.buildingBase > 0;
+                const result = prorateFixedAssetTaxByPrice(
+                  row.amount,
+                  basis.landBase,
+                  basis.buildingBase
+                );
+                return (
+                  <div className="mt-2.5 p-2.5 rounded-md bg-indigo-50/70 border border-indigo-200 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center space-x-1.5 text-[11px] font-bold text-indigo-950">
+                        <Calculator className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>固定資産税精算金 契約金額按分</span>
+                        <span className="px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[10px] font-semibold text-indigo-700">
+                          {basis.sourceLabel}
+                        </span>
+                      </div>
+                      {basis.isManualOverride && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateRow(row.id, {
+                              prorateLandBase: undefined,
+                              prorateBuildingBase: undefined,
+                            })
+                          }
+                          className="inline-flex items-center space-x-1 text-[10px] px-2 py-0.5 rounded bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold cursor-pointer"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          <span>自動取得に戻す</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
+                      <div className="md:col-span-3">
+                        <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                          土地契約金額 (円)
+                        </label>
+                        <input
+                          type="number"
+                          value={basis.landBase || ''}
+                          onChange={e =>
+                            onUpdateRow(row.id, {
+                              prorateLandBase: e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0),
+                              prorateBuildingBase:
+                                row.prorateBuildingBase !== undefined
+                                  ? row.prorateBuildingBase
+                                  : basis.buildingBase,
+                            })
+                          }
+                          placeholder="例: 20000000"
+                          className="w-full px-2 py-1 text-xs font-mono bg-white border border-indigo-300 rounded focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label className="block text-[10px] font-bold text-slate-600 mb-0.5">
+                          建物契約金額 (円・税込)
+                        </label>
+                        <input
+                          type="number"
+                          value={basis.buildingBase || ''}
+                          onChange={e =>
+                            onUpdateRow(row.id, {
+                              prorateLandBase:
+                                row.prorateLandBase !== undefined
+                                  ? row.prorateLandBase
+                                  : basis.landBase,
+                              prorateBuildingBase:
+                                e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          placeholder="例: 10000000"
+                          className="w-full px-2 py-1 text-xs font-mono bg-white border border-indigo-300 rounded focus:outline-hidden focus:ring-1 focus:ring-indigo-500"
+                        />
+                      </div>
+
+                      <div className="md:col-span-6 flex flex-wrap items-center gap-2 pt-3 md:pt-0">
+                        {hasBase ? (
+                          <>
+                            <div className="flex-1 min-w-[130px] bg-white px-2.5 py-1.5 rounded border border-blue-200">
+                              <div className="text-[10px] text-slate-500 font-semibold flex items-center justify-between">
+                                <span>土地分 (非課税)</span>
+                                <span className="font-mono text-blue-700">
+                                  {(result.landRatio * 100).toFixed(1)}%
+                                </span>
+                              </div>
+                              <div className="font-mono text-xs font-bold text-slate-900">
+                                {formatCurrency(result.landTax)}
+                              </div>
+                            </div>
+                            <div className="flex-1 min-w-[130px] bg-white px-2.5 py-1.5 rounded border border-emerald-200">
+                              <div className="text-[10px] text-slate-500 font-semibold flex items-center justify-between">
+                                <span>建物分 (税込)</span>
+                                <span className="font-mono text-emerald-700">
+                                  {(result.buildingRatio * 100).toFixed(1)}%
+                                </span>
+                              </div>
+                              <div className="font-mono text-xs font-bold text-slate-900">
+                                {formatCurrency(result.buildingTax)}
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="w-full text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 flex items-center space-x-1.5">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              土地・建物の契約金額を入力すると按分計算されます（未入力時は全額土地分として登録）
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           );
         })}

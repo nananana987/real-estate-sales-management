@@ -922,3 +922,33 @@ export function estimateFiscalYearEndDate(startDate: string): string {
   const prevDateObj = new Date(Date.UTC(targetYear, startM - 1, startD - 1));
   return prevDateObj.toISOString().slice(0, 10);
 }
+
+/**
+ * 固定資産税等精算金の総額を、土地と建物の契約金額の比率で按分する
+ * 端数ズレを防ぐため、土地分を四捨五入し、建物分 = 総額 - 土地分 として合計が必ず一致するようにする
+ */
+export function prorateFixedAssetTaxByPrice(
+  totalTax: number,
+  landPrice: number,
+  buildingPrice: number
+): { landTax: number; buildingTax: number; landRatio: number; buildingRatio: number } {
+  const safeTotal = Math.round(Number(totalTax) || 0);
+  const safeLand = Math.max(0, Number(landPrice) || 0);
+  const safeBldg = Math.max(0, Number(buildingPrice) || 0);
+  const baseTotal = safeLand + safeBldg;
+
+  if (baseTotal <= 0 || safeBldg === 0) {
+    return { landTax: safeTotal, buildingTax: 0, landRatio: 1, buildingRatio: 0 };
+  }
+  if (safeLand === 0) {
+    return { landTax: 0, buildingTax: safeTotal, landRatio: 0, buildingRatio: 1 };
+  }
+
+  const landRatio = safeLand / baseTotal;
+  const buildingRatio = safeBldg / baseTotal;
+  const landTax = Math.round(safeTotal * landRatio);
+  const buildingTax = safeTotal - landTax;
+
+  return { landTax, buildingTax, landRatio, buildingRatio };
+}
+

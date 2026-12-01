@@ -7,13 +7,14 @@ import {
 } from '../types';
 import { parseCsvRows, parseCostType } from './csvHelper';
 import { generateNextPropertyCode } from './codeGenerator';
-import { getPropertyPurchases } from './calculations';
+import { getPropertyPurchases, prorateFixedAssetTaxByPrice } from './calculations';
 
 export type LedgerEntryKind =
   | 'purchase_land'
   | 'purchase_building'
   | 'fixed_asset_tax_land'
   | 'fixed_asset_tax_building'
+  | 'fixed_asset_tax_prorate'
   | 'incidental_cost'
   | 'skip';
 
@@ -82,6 +83,8 @@ export interface ParsedLedgerRow {
   costType: string; // entryKind === 'incidental_cost' 時の費用区分
   payee: string; // 支払先 / 売主
   memo: string; // 内容・備考
+  prorateLandBase?: number; // 固都税按分用の土地契約金額（未指定時は物件/CSVから自動取得）
+  prorateBuildingBase?: number; // 固都税按分用の建物契約金額（未指定時は物件/CSVから自動取得）
 
   warnings: string[];
   errors: string[];
@@ -967,12 +970,25 @@ export function parseAccountingLedgerCsv(
       continue;
     }
 
-    // 集計行・繰越行・空行はスキップ
-    const summaryNoSpace = rawSummary.replace(/[\s　]/g, '');
+    // 集計行・月計行・繰越行・空行はスキップ（例: "※※月計※※", "※※累計※※", "【月計】", "前期繰越" 等）
+    const isSummaryMarkerCell = (cell: string): boolean => {
+      const compact = (cell || '').replace(/[\s　]/g, '');
+      if (!compact) return false;
+      if (/^[※\*＊\-ー―=＝【\[\(（<＜≪]*?(?:月計|累計|合計|小計|当月計|当期計|総計|前期繰越|次期繰越|繰越残高|前月繰越|次月繰越)[※\*＊\-ー―=＝】\]\)）>＞≫]*$/.test(compact)) {
+        return true;
+      }
+      if (/※+.*?(?:月計|累計|合計|小計|当月計|当期計|総計|繰越).*?※*/.test(compact)) {
+        return true;
+      }
+      return false;
+    };
+
     if (
       (!rawDate && debitAmount === 0 && creditAmount === 0) ||
-      /^(【?月計】?|【?累計】?|【?合計】?|【?小計】?|前期繰越|次期繰越|繰越残高|当月計)/.test(summaryNoSpace) ||
-      /^(【?月計】?|【?累計】?|【?合計】?|【?小計】?|前期繰越|次期繰越)/.test(col0.replace(/[\s　]/g, ''))
+      isSummaryMarkerCell(rawSummary) ||
+      isSummaryMarkerCell(col0) ||
+      isSummaryMarkerCell(rawDate) ||
+      row.some(cell => isSummaryMarkerCell(cell))
     ) {
       skippedRowsCount++;
       continue;
@@ -1031,7 +1047,8 @@ export function parseAccountingLedgerCsv(
       details.inferredEntryKind === 'purchase_land' ||
       details.inferredEntryKind === 'purchase_building' ||
       details.inferredEntryKind === 'fixed_asset_tax_land' ||
-      details.inferredEntryKind === 'fixed_asset_tax_building'
+      details.inferredEntryKind === 'fixed_asset_tax_building' ||
+      details.inferredEntryKind === 'fixed_asset_tax_prorate'
         ? details.inferredPayee
         : '';
     const newGroup = getOrCreateNewGroup(extractedAddress, coreAddress, sellerHintForGroup);
@@ -1087,11 +1104,109 @@ export function parseAccountingLedgerCsv(
     });
   }
 
+  // 2nd pass: 土地＋建物の取引で固定資産税精算金が分かれていない場合、自動で按分区分を初期提案する
+  parsedRows.forEach(r => {
+    if (r.entryKind !== 'fixed_asset_tax_land') return;
+    // 既に摘要に「土地」「建物」の明示や課税税率がある場合はそのままにする
+    if (r.rawSummary.includes('土地') || r.rawSummary.includes('建物')) return;
+    if (r.taxRate && parseFloat(toHalfWidthAlnum(r.taxRate)) > 0) return;
+
+    // 同じ物件対象に既に建物分の固都税行が別で存在するなら分割済みとみなす
+    const sameTargetHasBldgTax = parsedRows.some(
+      other =>
+        other.id !== r.id &&
+        other.entryKind === 'fixed_asset_tax_building' &&
+        other.targetMode === r.targetMode &&
+        (r.targetMode === 'existing'
+          ? other.targetPropertyId === r.targetPropertyId
+          : other.newGroupKey === r.newGroupKey)
+    );
+    if (sameTargetHasBldgTax) return;
+
+    const basis = getEffectiveProrateBasis(r, parsedRows, existingProperties);
+    if (basis.landBase > 0 && basis.buildingBase > 0) {
+      r.entryKind = 'fixed_asset_tax_prorate';
+    }
+  });
+
   return {
     rows: parsedRows,
     newGroups: Array.from(coreToNewGroupMap.values()),
     skippedRowsCount,
     detectedAccountHeaders,
+  };
+}
+
+/**
+ * 元帳CSV行に対する「固定資産税精算金の按分基準（土地契約金額・建物契約金額）」を算出する
+ * 1. 行に手入力の上書き値があればそれを優先
+ * 2. なければ対象物件（既存物件の仕入金額＋今回のCSVで同一物件に紐づく土地・建物仕入行）から自動集計
+ */
+export function getEffectiveProrateBasis(
+  row: ParsedLedgerRow,
+  allRows: ParsedLedgerRow[],
+  existingProperties: Property[]
+): { landBase: number; buildingBase: number; isManualOverride: boolean; sourceLabel: string } {
+  const isManualOverride =
+    row.prorateLandBase !== undefined || row.prorateBuildingBase !== undefined;
+
+  let autoLand = 0;
+  let autoBldg = 0;
+  const sourceParts: string[] = [];
+
+  if (row.targetMode === 'existing' && row.targetPropertyId) {
+    const existingProp = existingProperties.find(p => p.id === row.targetPropertyId);
+    if (existingProp) {
+      const purchases = getPropertyPurchases(existingProp);
+      const exLand = purchases.reduce((s, p) => s + (p.landPurchasePrice || 0), 0);
+      const exBldg = purchases.reduce(
+        (s, p) => s + (p.buildingPurchasePrice || 0) + (p.buildingPurchaseTax || 0),
+        0
+      );
+      if (exLand > 0 || exBldg > 0) {
+        autoLand += exLand;
+        autoBldg += exBldg;
+        sourceParts.push('登録済物件');
+      }
+    }
+  }
+
+  let csvLand = 0;
+  let csvBldg = 0;
+  allRows.forEach(other => {
+    if (!other.enabled || other.entryKind === 'skip') return;
+    const sameTarget =
+      other.targetMode === row.targetMode &&
+      (row.targetMode === 'existing'
+        ? Boolean(row.targetPropertyId) && other.targetPropertyId === row.targetPropertyId
+        : other.newGroupKey === row.newGroupKey);
+    if (!sameTarget) return;
+
+    if (other.entryKind === 'purchase_land') {
+      csvLand += Math.max(0, other.amount);
+    } else if (other.entryKind === 'purchase_building') {
+      csvBldg += Math.max(0, other.amount);
+    }
+  });
+
+  if (csvLand > 0 || csvBldg > 0) {
+    autoLand += csvLand;
+    autoBldg += csvBldg;
+    sourceParts.push('元帳CSV仕入行');
+  }
+
+  const landBase = row.prorateLandBase !== undefined ? row.prorateLandBase : autoLand;
+  const buildingBase = row.prorateBuildingBase !== undefined ? row.prorateBuildingBase : autoBldg;
+
+  return {
+    landBase,
+    buildingBase,
+    isManualOverride,
+    sourceLabel: isManualOverride
+      ? '手入力値'
+      : sourceParts.length > 0
+      ? sourceParts.join('＋') + 'から自動取得'
+      : '契約金額未検出',
   };
 }
 
@@ -1163,6 +1278,16 @@ export function applyLedgerRowsToProperties(
         rec.fixedAssetTaxSettlementLand = (rec.fixedAssetTaxSettlementLand || 0) + r.amount;
       } else if (r.entryKind === 'fixed_asset_tax_building') {
         rec.fixedAssetTaxSettlementBuilding = (rec.fixedAssetTaxSettlementBuilding || 0) + r.amount;
+      } else if (r.entryKind === 'fixed_asset_tax_prorate') {
+        const basis = getEffectiveProrateBasis(r, rows, existingProperties);
+        const { landTax, buildingTax } = prorateFixedAssetTaxByPrice(
+          r.amount,
+          basis.landBase,
+          basis.buildingBase
+        );
+        rec.fixedAssetTaxSettlementLand = (rec.fixedAssetTaxSettlementLand || 0) + landTax;
+        rec.fixedAssetTaxSettlementBuilding =
+          (rec.fixedAssetTaxSettlementBuilding || 0) + buildingTax;
       }
 
       rec.fixedAssetTaxSettlement =
@@ -1263,7 +1388,8 @@ export function applyLedgerRowsToProperties(
         r.entryKind === 'purchase_land' ||
         r.entryKind === 'purchase_building' ||
         r.entryKind === 'fixed_asset_tax_land' ||
-        r.entryKind === 'fixed_asset_tax_building'
+        r.entryKind === 'fixed_asset_tax_building' ||
+        r.entryKind === 'fixed_asset_tax_prorate'
     );
     const incidentalRows = targetRows.filter(r => r.entryKind === 'incidental_cost');
 
@@ -1379,7 +1505,8 @@ export function applyLedgerRowsToProperties(
         r.entryKind === 'purchase_land' ||
         r.entryKind === 'purchase_building' ||
         r.entryKind === 'fixed_asset_tax_land' ||
-        r.entryKind === 'fixed_asset_tax_building'
+        r.entryKind === 'fixed_asset_tax_building' ||
+        r.entryKind === 'fixed_asset_tax_prorate'
     );
     const incidentalRows = groupRows.filter(r => r.entryKind === 'incidental_cost');
 

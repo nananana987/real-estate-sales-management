@@ -32,6 +32,7 @@ import {
   SQM_TO_TSUBO,
   getPropertyPurchases,
   getManualOpeningInventoryCost,
+  prorateFixedAssetTaxByPrice,
 } from '../utils/calculations';
 import { generateNextPropertyCode } from '../utils/codeGenerator';
 import { DateInput } from './DateInput';
@@ -104,6 +105,9 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
 
   // Multiple Purchase Records (税込経理)
   const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  // 固定資産税等精算金 総額からの契約金額按分用の一時入力値
+  const [purchaseProrateInputs, setPurchaseProrateInputs] = useState<Record<string, string>>({});
+  const [saleProrateInputs, setSaleProrateInputs] = useState<Record<string, string>>({});
 
   const [isCarriedOver, setIsCarriedOver] = useState(false);
   const [initialInventoryCost, setInitialInventoryCost] = useState<number | ''>('');
@@ -248,6 +252,8 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
     setNewCostAttachments([]);
     setActiveTab(initialTab || 'purchase');
     setEditingSaleIndex(null);
+    setPurchaseProrateInputs({});
+    setSaleProrateInputs({});
   }, [editingProperty, isOpen, existingProperties, initialTab]);
 
   if (!isOpen) return null;
@@ -347,6 +353,40 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
     const tBldg = Number(item.fixedAssetTaxSettlementBuilding) || 0;
     item.fixedAssetTaxSettlement = tLand + tBldg;
     updated[index] = item;
+    setPurchases(updated);
+  };
+
+  const handleProratePurchaseFixedAssetTax = (index: number, rawTotalInput?: string) => {
+    const target = purchases[index];
+    if (!target) return;
+
+    const currentTotal =
+      (Number(target.fixedAssetTaxSettlementLand) || 0) +
+      (Number(target.fixedAssetTaxSettlementBuilding) || 0);
+    const totalToProrate =
+      rawTotalInput !== undefined && rawTotalInput.trim() !== ''
+        ? parseFloat(rawTotalInput)
+        : currentTotal;
+
+    if (isNaN(totalToProrate)) return;
+
+    const ownLand = Number(target.landPurchasePrice) || 0;
+    const ownBldg = Number(target.buildingPurchasePrice) || 0;
+    const allLand = purchases.reduce((sum, p) => sum + (Number(p.landPurchasePrice) || 0), 0);
+    const allBldg = purchases.reduce((sum, p) => sum + (Number(p.buildingPurchasePrice) || 0), 0);
+
+    const baseLand = ownLand + ownBldg > 0 ? ownLand : allLand;
+    const baseBldg = ownLand + ownBldg > 0 ? ownBldg : allBldg;
+    if (baseLand + baseBldg <= 0) return;
+
+    const { landTax, buildingTax } = prorateFixedAssetTaxByPrice(totalToProrate, baseLand, baseBldg);
+    const updated = [...purchases];
+    updated[index] = {
+      ...target,
+      fixedAssetTaxSettlementLand: landTax,
+      fixedAssetTaxSettlementBuilding: buildingTax,
+      fixedAssetTaxSettlement: landTax + buildingTax,
+    };
     setPurchases(updated);
   };
 
@@ -1601,7 +1641,7 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                         </div>
 
                         {/* 固定資産税等精算金 (土地 / 建物 税込入力) */}
-                        <div className="bg-blue-50/40 p-3 rounded-lg border border-blue-100 space-y-2">
+                        <div className="bg-blue-50/40 p-3 rounded-lg border border-blue-100 space-y-2.5">
                           <div className="flex items-center justify-between">
                             <span className="text-xs font-bold text-blue-950 flex items-center space-x-1">
                               <span>固定資産税等精算金 (支払・仕入原価算入)</span>
@@ -1610,6 +1650,85 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                               精算金合計: {formatCurrency(pTaxTotal)}
                             </span>
                           </div>
+
+                          {/* 土地・建物契約金額による按分ツール */}
+                          {(() => {
+                            const ownLand = Number(purchase.landPurchasePrice) || 0;
+                            const ownBldg = Number(purchase.buildingPurchasePrice) || 0;
+                            const useOwnBase = ownLand + ownBldg > 0;
+                            const baseLand = useOwnBase ? ownLand : curLandPrice;
+                            const baseBldg = useOwnBase ? ownBldg : curBldgPrice;
+                            const baseSum = baseLand + baseBldg;
+                            const canProrate = baseSum > 0;
+                            const key = purchase.id || String(pIdx);
+                            const inputVal = purchaseProrateInputs[key] ?? '';
+                            const hasTargetAmount =
+                              (inputVal.trim() !== '' && !isNaN(Number(inputVal))) || pTaxTotal !== 0;
+
+                            return (
+                              <div className="bg-white/90 px-2.5 py-2 rounded border border-blue-200/80 flex flex-wrap items-center justify-between gap-2">
+                                <div className="space-y-0.5">
+                                  <div className="text-[11px] font-bold text-slate-700 flex items-center space-x-1">
+                                    <Calculator className="w-3.5 h-3.5 text-blue-600" />
+                                    <span>総額を土地・建物の契約金額で按分</span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {canProrate ? (
+                                      <>
+                                        {!useOwnBase && <span className="mr-1">[物件全体仕入比率]</span>}
+                                        土地{' '}
+                                        <strong className="font-mono text-slate-700">
+                                          {((baseLand / baseSum) * 100).toFixed(1)}%
+                                        </strong>{' '}
+                                        ／ 建物{' '}
+                                        <strong className="font-mono text-slate-700">
+                                          {((baseBldg / baseSum) * 100).toFixed(1)}%
+                                        </strong>
+                                      </>
+                                    ) : (
+                                      <span>※土地・建物の仕入契約金額を入力すると按分できます</span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center space-x-1.5">
+                                  <input
+                                    type="number"
+                                    value={inputVal}
+                                    onChange={e =>
+                                      setPurchaseProrateInputs(prev => ({
+                                        ...prev,
+                                        [key]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        if (canProrate && hasTargetAmount) {
+                                          handleProratePurchaseFixedAssetTax(pIdx, inputVal);
+                                        }
+                                      }
+                                    }}
+                                    placeholder={
+                                      pTaxTotal !== 0 ? `現在計: ${pTaxTotal}` : '精算金総額(円)'
+                                    }
+                                    className="w-36 px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-300 rounded focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={!canProrate || !hasTargetAmount}
+                                    onClick={() => handleProratePurchaseFixedAssetTax(pIdx, inputVal)}
+                                    className={`px-2.5 py-1 text-[11px] font-bold rounded border transition-colors ${
+                                      canProrate && hasTargetAmount
+                                        ? 'bg-blue-600 hover:bg-blue-700 text-white border-blue-600 cursor-pointer'
+                                        : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                                    }`}
+                                  >
+                                    契約金額で按分
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })()}
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             <div>
@@ -2721,13 +2840,114 @@ export const PropertyFormModal: React.FC<PropertyFormModalProps> = ({
                             </div>
 
                             {/* 売上 固定資産税等精算金 (土地 / 建物 税込分割) */}
-                            <div className="bg-blue-50/40 p-2.5 rounded border border-blue-100 space-y-1.5">
+                            <div className="bg-blue-50/40 p-2.5 rounded border border-blue-100 space-y-2">
                               <div className="flex items-center justify-between text-xs font-bold text-blue-950">
                                 <span>固定資産税等精算金 (受取・売上算入)</span>
                                 <span className="font-mono text-blue-700">
                                   精算金計: {formatCurrency(saleTaxTotal)}
                                 </span>
                               </div>
+
+                              {/* 売上 土地・建物契約金額による按分ツール */}
+                              {(() => {
+                                const sLandBase = Number(sale.landPrice) || 0;
+                                const sBldgBase = Number(sale.buildingPrice) || 0;
+                                const sBaseSum = sLandBase + sBldgBase;
+                                const canProrateSale = sBaseSum > 0;
+                                const sKey = sale.id || String(index);
+                                const sInputVal = saleProrateInputs[sKey] ?? '';
+                                const hasSaleTarget =
+                                  (sInputVal.trim() !== '' && !isNaN(Number(sInputVal))) ||
+                                  saleTaxTotal !== 0;
+
+                                const applySaleProration = () => {
+                                  const totalToProrate =
+                                    sInputVal.trim() !== ''
+                                      ? parseFloat(sInputVal)
+                                      : saleTaxTotal;
+                                  if (isNaN(totalToProrate) || !canProrateSale) return;
+                                  const { landTax, buildingTax } = prorateFixedAssetTaxByPrice(
+                                    totalToProrate,
+                                    sLandBase,
+                                    sBldgBase
+                                  );
+                                  const updated = [...sales];
+                                  updated[index] = {
+                                    ...sale,
+                                    fixedAssetTaxSettlementLand: landTax,
+                                    fixedAssetTaxSettlementBuilding: buildingTax,
+                                    fixedAssetTaxSettlementBuildingTax: 0,
+                                    fixedAssetTaxSettlement: landTax + buildingTax,
+                                  };
+                                  setSales(updated);
+                                };
+
+                                return (
+                                  <div className="bg-white/90 px-2 py-1.5 rounded border border-blue-200/80 flex flex-wrap items-center justify-between gap-2">
+                                    <div className="space-y-0.5">
+                                      <div className="text-[10px] font-bold text-slate-700 flex items-center space-x-1">
+                                        <Calculator className="w-3 h-3 text-blue-600" />
+                                        <span>総額を土地・建物の売却金額で按分</span>
+                                      </div>
+                                      <div className="text-[10px] text-slate-500">
+                                        {canProrateSale ? (
+                                          <>
+                                            土地{' '}
+                                            <strong className="font-mono text-slate-700">
+                                              {((sLandBase / sBaseSum) * 100).toFixed(1)}%
+                                            </strong>{' '}
+                                            ／ 建物{' '}
+                                            <strong className="font-mono text-slate-700">
+                                              {((sBldgBase / sBaseSum) * 100).toFixed(1)}%
+                                            </strong>
+                                          </>
+                                        ) : (
+                                          <span>※土地・建物の売却金額を入力すると按分できます</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center space-x-1.5">
+                                      <input
+                                        type="number"
+                                        value={sInputVal}
+                                        onChange={e =>
+                                          setSaleProrateInputs(prev => ({
+                                            ...prev,
+                                            [sKey]: e.target.value,
+                                          }))
+                                        }
+                                        onKeyDown={e => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            if (canProrateSale && hasSaleTarget) {
+                                              applySaleProration();
+                                            }
+                                          }
+                                        }}
+                                        placeholder={
+                                          saleTaxTotal !== 0
+                                            ? `現在計: ${saleTaxTotal}`
+                                            : '精算金総額(円)'
+                                        }
+                                        className="w-32 px-2 py-1 text-xs font-mono bg-slate-50 border border-slate-300 rounded focus:outline-hidden focus:ring-1 focus:ring-blue-500"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={!canProrateSale || !hasSaleTarget}
+                                        onClick={applySaleProration}
+                                        className={`px-2 py-1 text-[10px] font-bold rounded border transition-colors ${
+                                          canProrateSale && hasSaleTarget
+                                            ? 'bg-blue-600 hover:bg-blue-700 text-white border-blue-600 cursor-pointer'
+                                            : 'bg-slate-100 text-slate-400 border-slate-200 cursor-not-allowed'
+                                        }`}
+                                      >
+                                        契約金額で按分
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })()}
+
                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <div>
                                   <label className="block text-[10px] font-semibold text-slate-600 mb-0.5">
