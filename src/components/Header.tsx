@@ -286,7 +286,7 @@ export const Header: React.FC<HeaderProps> = ({
             }`}
           >
             <Boxes className="w-3.5 h-3.5" />
-            <span>期末棚卸一覧表 (在庫原価)</span>
+            <span>棚卸一覧表 (期末・指定日)</span>
           </button>
 
           <button

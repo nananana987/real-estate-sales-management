@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Boxes,
   Download,
@@ -8,27 +8,24 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
-  Building2,
-  ExternalLink,
   ChevronDown,
-  ChevronRight,
-  Filter,
-  CheckCircle2,
-  Layers,
   LayoutList,
   LayoutGrid,
+  Calendar,
+  RotateCcw,
 } from 'lucide-react';
 import { Property, FiscalYear } from '../types';
 import {
   calculatePropertyFinancials,
   formatCurrency,
   formatArea,
-  calculateAccountingSummary,
   getStatusBadgeClass,
   getPropertyTypeBadgeClass,
   isPropertySoldInPriorPeriod,
+  getPropertyPurchases,
 } from '../utils/calculations';
 import { downloadCSV } from '../utils/storage';
+import { DateInput } from './DateInput';
 
 interface InventoryReportViewProps {
   properties: Property[];
@@ -39,12 +36,41 @@ interface InventoryReportViewProps {
 type SortField = 'code' | 'date' | 'acquisition' | 'cogs' | 'endingInventory';
 type SortOrder = 'asc' | 'desc';
 
+function formatLocalYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
   properties,
   currentFY,
   onSelectProperty,
 }) => {
-  const summary = calculateAccountingSummary(properties, currentFY);
+  // 基準日モード: 'period_end' (当期末) or 'as_of_date' (指定日時点)
+  const [dateMode, setDateMode] = useState<'period_end' | 'as_of_date'>('period_end');
+  const [customAsOfDate, setCustomAsOfDate] = useState<string>(currentFY.endDate);
+
+  useEffect(() => {
+    if (dateMode === 'period_end') {
+      setCustomAsOfDate(currentFY.endDate);
+    }
+  }, [currentFY.endDate, dateMode]);
+
+  // クイックプリセット用の日付（本日・前月末・当月末）
+  const datePresets = useMemo(() => {
+    const now = new Date();
+    const today = formatLocalYmd(now);
+    const prevMonthEnd = formatLocalYmd(new Date(now.getFullYear(), now.getMonth(), 0));
+    const thisMonthEnd = formatLocalYmd(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+    return { today, prevMonthEnd, thisMonthEnd };
+  }, []);
+
+  const isValidCustomDate = /^\d{4}-\d{2}-\d{2}$/.test(customAsOfDate);
+  const isCustomDateMode = dateMode === 'as_of_date' && isValidCustomDate;
+  const effectiveAsOfDate = isCustomDateMode ? customAsOfDate : undefined;
+  const displayReferenceDate = isCustomDateMode ? customAsOfDate : currentFY.endDate;
 
   // States for filter, search, sort, and display options
   const [searchQuery, setSearchQuery] = useState('');
@@ -54,12 +80,16 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
   const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(new Set());
   const [viewStyle, setViewStyle] = useState<'table' | 'cards'>('table'); // Default: 一覧表(table)
 
-  // Calculate row financials (前期以前に売却完了した物件は当期の棚卸一覧から除外)
+  // Calculate row financials
+  // - 期末基準、または指定日が当期開始日以降: 前期以前に売却完了した物件を除外
+  // - 指定日が当期開始日より前: 全物件を対象にその指定日時点の棚卸高を算出
   const allRows = useMemo(() => {
+    const excludePriorSold = !effectiveAsOfDate || effectiveAsOfDate >= currentFY.startDate;
+
     return properties
-      .filter(prop => !isPropertySoldInPriorPeriod(prop, currentFY))
+      .filter(prop => (excludePriorSold ? !isPropertySoldInPriorPeriod(prop, currentFY) : true))
       .map(prop => {
-        const fin = calculatePropertyFinancials(prop, currentFY);
+        const fin = calculatePropertyFinancials(prop, currentFY, effectiveAsOfDate);
         const landAreaNum =
           prop.landArea !== undefined && prop.landArea !== null && prop.landArea !== ''
             ? Number(prop.landArea)
@@ -69,11 +99,27 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
             ? Number(prop.buildingArea)
             : undefined;
 
+        // 基準日時点の取得日（仕入決済日）
+        let displaySettlementDate = prop.settlementDate || '';
+        if (effectiveAsOfDate) {
+          const settledDates = getPropertyPurchases(prop)
+            .map(p => (p.settlementDate || '').trim())
+            .filter(d => Boolean(d) && d <= effectiveAsOfDate)
+            .sort();
+          displaySettlementDate =
+            settledDates.length > 0
+              ? settledDates[settledDates.length - 1]
+              : prop.settlementDate && prop.settlementDate <= effectiveAsOfDate
+              ? prop.settlementDate
+              : '';
+        }
+
         return {
           property: prop,
           fin,
           landAreaNum,
           buildingAreaNum,
+          displaySettlementDate,
         };
       })
       .filter(
@@ -83,7 +129,12 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
           row.fin.totalCostOfGoodsSold > 0 ||
           row.fin.settledAcquisitionCost > 0
       );
-  }, [properties, currentFY]);
+  }, [properties, currentFY, effectiveAsOfDate]);
+
+  const inventoryTotalAll = useMemo(
+    () => allRows.reduce((sum, r) => sum + r.fin.endingInventory, 0),
+    [allRows]
+  );
 
   // Filter and Sort
   const filteredAndSortedRows = useMemo(() => {
@@ -118,8 +169,8 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
             sensitivity: 'base',
           });
         } else if (sortField === 'date') {
-          const dateA = a.property.settlementDate || '';
-          const dateB = b.property.settlementDate || '';
+          const dateA = a.displaySettlementDate || '';
+          const dateB = b.displaySettlementDate || '';
           cmp = dateA.localeCompare(dateB);
         } else if (sortField === 'acquisition') {
           cmp = a.fin.settledAcquisitionCost - b.fin.settledAcquisitionCost;
@@ -181,30 +232,50 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
 
   // CSV Export
   const handleExportCSV = () => {
-    let csv = `期末棚卸一覧表 (商品・仕掛品内訳書)\n`;
+    const csvTitle = isCustomDateMode
+      ? `棚卸一覧表（${displayReferenceDate}時点・商品・仕掛品内訳書）`
+      : `期末棚卸一覧表 (商品・仕掛品内訳書)`;
+    const totalLabel = isCustomDateMode
+      ? `指定日時点商品棚卸高合計`
+      : `期末商品棚卸高合計`;
+    const balanceHeader = isCustomDateMode ? `棚卸残高(円)` : `期末棚卸残高(円)`;
+
+    let csv = `${csvTitle}\n`;
     csv += `事業年度,${currentFY.name}\n`;
-    csv += `基準期末日,${currentFY.endDate}\n`;
-    csv += `期末商品棚卸高合計,${totals.endingInventory}\n\n`;
+    csv += `基準日,${displayReferenceDate}${isCustomDateMode ? ' (指定日時点)' : ' (期末日)'}\n`;
+    csv += `${totalLabel},${totals.endingInventory}\n\n`;
 
-    csv += `No,物件管理コード,物件所在地,地目,種類,土地面積(㎡),建物面積(㎡),取得日(仕入決済日),状態,期首繰越原価(円),総仕入原価[決済済](円),計上売上原価(円),期末棚卸残高(円),原価計算プロセス・根拠メモ\n`;
+    csv += `No,物件管理コード,物件所在地,地目,種類,土地面積(㎡),建物面積(㎡),取得日(仕入決済日),状態,期首繰越原価(円),総仕入原価[決済済](円),計上売上原価(円),${balanceHeader},原価計算プロセス・根拠メモ\n`;
 
-    filteredAndSortedRows.forEach(({ property: prop, fin, landAreaNum, buildingAreaNum }, idx) => {
-      const calcNotes = (prop.sales || [])
-        .map(s => (s.costCalculationNote ? `[${s.buyerName || s.partialSaleName || '売上'}] ${s.costCalculationNote}` : ''))
-        .filter(Boolean)
-        .join(' / ');
+    filteredAndSortedRows.forEach(
+      ({ property: prop, fin, landAreaNum, buildingAreaNum, displaySettlementDate }, idx) => {
+        const calcNotes = (prop.sales || [])
+          .filter(
+            s =>
+              !effectiveAsOfDate ||
+              !s.settlementDate ||
+              s.settlementDate <= effectiveAsOfDate
+          )
+          .map(s =>
+            s.costCalculationNote
+              ? `[${s.buyerName || s.partialSaleName || '売上'}] ${s.costCalculationNote}`
+              : ''
+          )
+          .filter(Boolean)
+          .join(' / ');
 
-      const landStr = landAreaNum !== undefined ? landAreaNum : '';
-      const bldgStr = buildingAreaNum !== undefined ? buildingAreaNum : '';
+        const landStr = landAreaNum !== undefined ? landAreaNum : '';
+        const bldgStr = buildingAreaNum !== undefined ? buildingAreaNum : '';
 
-      csv += `${idx + 1},"${prop.code}","${prop.location || prop.name}","${prop.landCategory || '-'}","${
-        prop.propertyType || '-'
-      }",${landStr},${bldgStr},"${prop.settlementDate || '-'}","${fin.statusLabel}",${
-        fin.beginningInventory
-      },${fin.settledAcquisitionCost},${
-        fin.totalCostOfGoodsSold
-      },${fin.endingInventory},"${calcNotes || prop.notes || '-'}"\n`;
-    });
+        csv += `${idx + 1},"${prop.code}","${prop.location || prop.name}","${prop.landCategory || '-'}","${
+          prop.propertyType || '-'
+        }",${landStr},${bldgStr},"${displaySettlementDate || '-'}","${fin.statusLabel}",${
+          fin.beginningInventory
+        },${fin.settledAcquisitionCost},${
+          fin.totalCostOfGoodsSold
+        },${fin.endingInventory},"${calcNotes || prop.notes || '-'}"\n`;
+      }
+    );
 
     // Total row
     csv += `合計,,,,,,${totals.landArea > 0 ? totals.landArea : ''},${
@@ -213,14 +284,25 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
       totals.cogs
     },${totals.endingInventory},\n`;
 
-    downloadCSV(
-      `期末棚卸一覧表_${currentFY.periodNumber}期_${new Date().toISOString().slice(0, 10)}.csv`,
-      csv
-    );
+    const fileName = isCustomDateMode
+      ? `棚卸一覧表_${displayReferenceDate}時点.csv`
+      : `期末棚卸一覧表_${currentFY.periodNumber}期_${currentFY.endDate}.csv`;
+
+    downloadCSV(fileName, csv);
   };
 
   const handlePrint = () => {
     window.print();
+  };
+
+  const handleSelectCustomDate = (dateStr: string) => {
+    setCustomAsOfDate(dateStr);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      setDateMode('as_of_date');
+    } else if (!dateStr) {
+      setDateMode('period_end');
+      setCustomAsOfDate(currentFY.endDate);
+    }
   };
 
   return (
@@ -229,13 +311,23 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
       <div className="hidden print:block mb-3 border-b-2 border-slate-800 pb-2">
         <div className="flex justify-between items-end">
           <div>
-            <div className="text-[10px] text-slate-600 font-bold">{currentFY.name}（基準日: {currentFY.endDate}）</div>
-            <h1 className="text-base font-bold text-slate-900 tracking-tight">期末棚卸一覧表 (商品・仕掛品原価一覧)</h1>
+            <div className="text-[10px] text-slate-600 font-bold">
+              {currentFY.name}（基準日: {displayReferenceDate}{' '}
+              {isCustomDateMode ? '時点' : '期末'}）
+            </div>
+            <h1 className="text-base font-bold text-slate-900 tracking-tight">
+              {isCustomDateMode
+                ? `棚卸一覧表（${displayReferenceDate}時点・商品・仕掛品原価一覧）`
+                : '期末棚卸一覧表 (商品・仕掛品原価一覧)'}
+            </h1>
           </div>
           <div className="text-right">
-            <div className="text-[10px] text-slate-500">印刷日時: {new Date().toLocaleDateString('ja-JP')}</div>
+            <div className="text-[10px] text-slate-500">
+              印刷日時: {new Date().toLocaleDateString('ja-JP')}
+            </div>
             <div className="text-xs font-bold text-emerald-800 font-mono">
-              期末棚卸高合計: {formatCurrency(totals.endingInventory)} ({filteredAndSortedRows.length}件)
+              {isCustomDateMode ? `${displayReferenceDate}時点 棚卸高合計` : '期末棚卸高合計'}:{' '}
+              {formatCurrency(totals.endingInventory)} ({filteredAndSortedRows.length}件)
             </div>
           </div>
         </div>
@@ -244,18 +336,37 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
       {/* Header Bar */}
       <div className="bg-white p-3.5 rounded-lg border border-slate-200 shadow-2xs flex flex-col md:flex-row md:items-center md:justify-between gap-2.5 no-print">
         <div>
-          <div className="flex items-center space-x-1.5">
-            <span className="px-2 py-0.2 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-              {currentFY.name} 期末棚卸資産
+          <div className="flex items-center space-x-1.5 flex-wrap gap-y-1">
+            <span
+              className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                isCustomDateMode
+                  ? 'bg-indigo-100 text-indigo-800 border-indigo-200'
+                  : 'bg-emerald-100 text-emerald-800 border-emerald-200'
+              }`}
+            >
+              {isCustomDateMode
+                ? `指定日時点 棚卸資産`
+                : `${currentFY.name} 期末棚卸資産`}
             </span>
-            <span className="text-[11px] text-slate-500 font-mono">（基準日: {currentFY.endDate}）</span>
+            <span className="text-[11px] text-slate-500 font-mono font-semibold">
+              （基準日: {displayReferenceDate}
+              {isCustomDateMode ? ' 時点' : ' 期末'}）
+            </span>
           </div>
           <h2 className="text-base font-bold text-slate-900 mt-0.5 tracking-tight flex items-center space-x-2">
-            <Boxes className="w-4 h-4 text-emerald-600" />
-            <span>期末棚卸一覧表</span>
+            <Boxes
+              className={`w-4 h-4 ${isCustomDateMode ? 'text-indigo-600' : 'text-emerald-600'}`}
+            />
+            <span>
+              {isCustomDateMode
+                ? `棚卸一覧表（${displayReferenceDate} 時点）`
+                : '期末棚卸一覧表'}
+            </span>
           </h2>
           <p className="text-[11px] text-slate-600 mt-0.5">
-            保有中および当期取引対象物件の前期繰越・当期仕入・計上売上原価・期末棚卸残高をコンパクトに一覧表示します。
+            {isCustomDateMode
+              ? `${displayReferenceDate} までに決済された仕入・支払済み付随費用および決済済み売上原価のみを集計した時点棚卸一覧です。`
+              : '保有中および当期取引対象物件の前期繰越・当期仕入・計上売上原価・期末棚卸残高をコンパクトに一覧表示します。'}
           </p>
         </div>
 
@@ -309,10 +420,131 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
         </div>
       </div>
 
+      {/* 基準日指定バー (期末 / 指定日時点の切り替え) */}
+      <div
+        className={`p-2.5 rounded-lg border shadow-2xs flex flex-wrap items-center justify-between gap-2.5 no-print transition-colors ${
+          isCustomDateMode
+            ? 'bg-indigo-50/70 border-indigo-200'
+            : 'bg-white border-slate-200'
+        }`}
+      >
+        <div className="flex items-center flex-wrap gap-2">
+          <div className="flex items-center space-x-1.5 text-xs font-bold text-slate-700">
+            <Calendar
+              className={`w-3.5 h-3.5 ${
+                isCustomDateMode ? 'text-indigo-600' : 'text-emerald-600'
+              }`}
+            />
+            <span>棚卸基準日:</span>
+          </div>
+
+          {/* 期末 / プリセットボタン */}
+          <div className="inline-flex rounded-md border border-slate-200 bg-slate-100/80 p-0.5 flex-wrap gap-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setDateMode('period_end');
+                setCustomAsOfDate(currentFY.endDate);
+              }}
+              className={`px-2.5 py-1 rounded text-[11px] font-bold transition-all cursor-pointer ${
+                !isCustomDateMode
+                  ? 'bg-emerald-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+              title={`当期末（${currentFY.endDate}）の棚卸一覧表を表示`}
+            >
+              期末日 ({currentFY.endDate})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDateMode('as_of_date');
+                setCustomAsOfDate(datePresets.today);
+              }}
+              className={`px-2 py-1 rounded text-[11px] font-bold transition-all cursor-pointer ${
+                isCustomDateMode && customAsOfDate === datePresets.today
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+              title={`本日（${datePresets.today}）時点の棚卸一覧表を表示`}
+            >
+              本日
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDateMode('as_of_date');
+                setCustomAsOfDate(datePresets.prevMonthEnd);
+              }}
+              className={`px-2 py-1 rounded text-[11px] font-bold transition-all cursor-pointer ${
+                isCustomDateMode && customAsOfDate === datePresets.prevMonthEnd
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+              title={`前月末（${datePresets.prevMonthEnd}）時点の棚卸一覧表を表示`}
+            >
+              前月末 ({datePresets.prevMonthEnd})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDateMode('as_of_date');
+                setCustomAsOfDate(datePresets.thisMonthEnd);
+              }}
+              className={`px-2 py-1 rounded text-[11px] font-bold transition-all cursor-pointer ${
+                isCustomDateMode && customAsOfDate === datePresets.thisMonthEnd
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:bg-white hover:text-slate-900'
+              }`}
+              title={`当月末（${datePresets.thisMonthEnd}）時点の棚卸一覧表を表示`}
+            >
+              当月末 ({datePresets.thisMonthEnd})
+            </button>
+          </div>
+
+          {/* 任意の日付入力 */}
+          <div className="flex items-center space-x-1.5">
+            <span className="text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+              日付指定:
+            </span>
+            <div className="w-40">
+              <DateInput
+                value={customAsOfDate}
+                onChange={handleSelectCustomDate}
+                placeholder="例: 2026/09/30"
+                className="!py-1 !text-xs"
+              />
+            </div>
+            {isCustomDateMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDateMode('period_end');
+                  setCustomAsOfDate(currentFY.endDate);
+                }}
+                className="inline-flex items-center space-x-1 px-2 py-1 text-[11px] font-bold text-indigo-700 bg-white hover:bg-indigo-100 border border-indigo-200 rounded transition-colors cursor-pointer"
+                title="期末基準へ戻す"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>期末へ戻す</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isCustomDateMode && (
+          <div className="text-[11px] font-bold text-indigo-800 bg-white/90 px-2.5 py-1 rounded border border-indigo-200">
+            ※ {displayReferenceDate} 時点までの決済・支払のみで算出中（印刷・CSVにも反映）
+          </div>
+        )}
+      </div>
+
       {/* Summary KPI Ribbon */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 no-print">
         <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-2xs">
-          <span className="text-[11px] text-slate-500 font-medium">期末棚卸残高あり物件</span>
+          <span className="text-[11px] text-slate-500 font-medium">
+            {isCustomDateMode ? '指定日時点 棚卸残高あり物件' : '期末棚卸残高あり物件'}
+          </span>
           <p className="text-lg font-bold text-slate-900 mt-0.5 font-mono">
             {allRows.filter(r => r.fin.endingInventory > 0).length}{' '}
             <span className="text-xs font-normal text-slate-500">/ 全 {allRows.length} 物件</span>
@@ -320,23 +552,45 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
         </div>
 
         <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-2xs">
-          <span className="text-[11px] text-slate-500 font-medium">総仕入原価累計 (決済済)</span>
+          <span className="text-[11px] text-slate-500 font-medium">
+            総仕入原価累計 (決済済{isCustomDateMode ? `・${displayReferenceDate}迄` : ''})
+          </span>
           <p className="text-lg font-bold text-blue-700 mt-0.5 font-mono">
             {formatCurrency(allRows.reduce((sum, r) => sum + r.fin.settledAcquisitionCost, 0))}
           </p>
         </div>
 
         <div className="bg-white p-3 rounded-lg border border-slate-200 shadow-2xs">
-          <span className="text-[11px] text-slate-500 font-medium">計上売上原価累計</span>
+          <span className="text-[11px] text-slate-500 font-medium">
+            計上売上原価累計{isCustomDateMode ? ` (${displayReferenceDate}迄)` : ''}
+          </span>
           <p className="text-lg font-bold text-amber-700 mt-0.5 font-mono">
             {formatCurrency(allRows.reduce((sum, r) => sum + r.fin.totalCostOfGoodsSold, 0))}
           </p>
         </div>
 
-        <div className="bg-emerald-50/90 p-3 rounded-lg border border-emerald-300 shadow-2xs">
-          <span className="text-[11px] text-emerald-800 font-bold">期末商品棚卸高 (合計)</span>
-          <p className="text-lg font-bold text-emerald-900 mt-0.5 font-mono">
-            {formatCurrency(summary.endingInventoryTotal)}
+        <div
+          className={`p-3 rounded-lg border shadow-2xs ${
+            isCustomDateMode
+              ? 'bg-indigo-50/90 border-indigo-300'
+              : 'bg-emerald-50/90 border-emerald-300'
+          }`}
+        >
+          <span
+            className={`text-[11px] font-bold ${
+              isCustomDateMode ? 'text-indigo-800' : 'text-emerald-800'
+            }`}
+          >
+            {isCustomDateMode
+              ? `${displayReferenceDate}時点 棚卸高 (合計)`
+              : '期末商品棚卸高 (合計)'}
+          </span>
+          <p
+            className={`text-lg font-bold mt-0.5 font-mono ${
+              isCustomDateMode ? 'text-indigo-900' : 'text-emerald-900'
+            }`}
+          >
+            {formatCurrency(inventoryTotalAll)}
           </p>
         </div>
       </div>
@@ -355,7 +609,8 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              期末棚卸残高あり ({allRows.filter(r => r.fin.endingInventory > 0).length})
+              {isCustomDateMode ? '時点棚卸残高あり' : '期末棚卸残高あり'} (
+              {allRows.filter(r => r.fin.endingInventory > 0).length})
             </button>
             <button
               type="button"
@@ -502,10 +757,12 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                     <th
                       className="py-2 px-1.5 text-right whitespace-nowrap bg-emerald-50/70 text-emerald-900 cursor-pointer select-none hover:bg-emerald-100/80 transition-colors"
                       onClick={() => handleSort('endingInventory')}
-                      title="期末棚卸残高で並び替え"
+                      title={isCustomDateMode ? '時点棚卸残高で並び替え' : '期末棚卸残高で並び替え'}
                     >
                       <div className="flex items-center justify-end space-x-0.5">
-                        <span className="font-bold">期末棚卸高</span>
+                        <span className="font-bold">
+                          {isCustomDateMode ? '時点棚卸高' : '期末棚卸高'}
+                        </span>
                         <span className="no-print inline-flex">
                           {sortField === 'endingInventory' ? (
                             sortOrder === 'asc' ? (
@@ -523,7 +780,8 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-[11px]">
-                  {filteredAndSortedRows.map(({ property: prop, fin, landAreaNum, buildingAreaNum }) => {
+                  {filteredAndSortedRows.map(
+                    ({ property: prop, fin, landAreaNum, buildingAreaNum, displaySettlementDate }) => {
                     const isExpanded = expandedRowIds.has(prop.id);
                     const statusBadge = getStatusBadgeClass(fin.status);
                     const typeBadge = getPropertyTypeBadgeClass(prop.propertyType);
@@ -592,7 +850,7 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                               : '-'}
                           </td>
                           <td className="py-1.5 px-1.5 col-date font-mono text-slate-700 whitespace-nowrap tracking-tight">
-                            {prop.settlementDate || '-'}
+                            {displaySettlementDate || '-'}
                           </td>
                           <td className="py-1.5 px-1.5 text-center whitespace-nowrap">
                             <span
@@ -654,7 +912,16 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                                 {prop.sales && prop.sales.length > 0 ? (
                                   <div className="space-y-1.5 pl-1">
                                     {prop.sales.map((sale, sIdx) => {
-                                      const isSaleSettled = Boolean(sale.settlementDate && sale.settlementDate.trim());
+                                      const hasSettlementDate = Boolean(
+                                        sale.settlementDate && sale.settlementDate.trim()
+                                      );
+                                      const isAfterReferenceDate = Boolean(
+                                        hasSettlementDate &&
+                                          effectiveAsOfDate &&
+                                          sale.settlementDate! > effectiveAsOfDate
+                                      );
+                                      const isSaleSettled =
+                                        hasSettlementDate && !isAfterReferenceDate;
                                       return (
                                         <div
                                           key={sale.id}
@@ -665,13 +932,26 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                                               【売上#{sIdx + 1}】 {sale.buyerName} 様{' '}
                                               {sale.partialSaleName ? `(${sale.partialSaleName})` : ''}
                                               {isSaleSettled ? (
-                                                <span className="ml-1 text-emerald-700">[決済: {sale.settlementDate}]</span>
+                                                <span className="ml-1 text-emerald-700">
+                                                  [決済: {sale.settlementDate}]
+                                                </span>
+                                              ) : isAfterReferenceDate ? (
+                                                <span className="ml-1 text-indigo-700">
+                                                  [決済: {sale.settlementDate}（基準日後のため未控除）]
+                                                </span>
                                               ) : (
-                                                <span className="ml-1 text-amber-700">[未決済（期末棚卸高は未控除）]</span>
+                                                <span className="ml-1 text-amber-700">
+                                                  [未決済（棚卸高は未控除）]
+                                                </span>
                                               )}
                                             </span>
                                             <span className="font-mono text-amber-800 font-bold">
-                                              {isSaleSettled ? '計上売上原価' : '予定売上原価(未決済)'}: {formatCurrency(sale.costOfGoodsSold)}
+                                              {isSaleSettled
+                                                ? '計上売上原価'
+                                                : isAfterReferenceDate
+                                                ? '基準日後売上原価(未控除)'
+                                                : '予定売上原価(未決済)'}
+                                              : {formatCurrency(sale.costOfGoodsSold)}
                                             </span>
                                           </div>
                                           <p className="text-slate-600 mt-1 leading-relaxed">
@@ -683,8 +963,9 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                                   </div>
                                 ) : (
                                   <p className="text-slate-500 text-[11px]">
-                                    現在未売却のため、決済済仕入原価 {formatCurrency(fin.settledAcquisitionCost)}{' '}
-                                    が全額期末棚卸高（仕掛品・商品）として計上されています。
+                                    {isCustomDateMode
+                                      ? `${displayReferenceDate}時点で未売却のため、決済済仕入原価 ${formatCurrency(fin.settledAcquisitionCost)} が全額棚卸高（仕掛品・商品）として計上されています。`
+                                      : `現在未売却のため、決済済仕入原価 ${formatCurrency(fin.settledAcquisitionCost)} が全額期末棚卸高（仕掛品・商品）として計上されています。`}
                                   </p>
                                 )}
 
@@ -706,7 +987,9 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                 <tfoot className="bg-slate-100/90 font-bold border-t-2 border-slate-300 text-slate-900 text-xs">
                   <tr>
                     <td colSpan={3} className="py-2.5 px-2 text-center text-slate-700">
-                      期末棚卸 合計 ({filteredAndSortedRows.length}件)
+                      {isCustomDateMode
+                        ? `${displayReferenceDate}時点 棚卸合計 (${filteredAndSortedRows.length}件)`
+                        : `期末棚卸 合計 (${filteredAndSortedRows.length}件)`}
                     </td>
                     <td className="py-2.5 px-1.5 text-right font-mono text-slate-800 whitespace-nowrap tracking-tight">
                       {totals.landArea > 0
@@ -779,7 +1062,9 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
 
                     <div className="flex items-center space-x-3">
                       <div className="text-right">
-                        <span className="text-[10px] text-slate-500">期末棚卸残高</span>
+                        <span className="text-[10px] text-slate-500">
+                          {isCustomDateMode ? `${displayReferenceDate}時点 棚卸残高` : '期末棚卸残高'}
+                        </span>
                         <p className="text-sm font-bold text-emerald-700 font-mono">
                           {formatCurrency(fin.endingInventory)}
                         </p>
@@ -799,25 +1084,27 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                       <div className="bg-slate-50 p-2 rounded border border-slate-200">
                         <span className="text-[10px] text-slate-500">前期繰越原価</span>
-                        <p className="font-bold text-slate-800 font-mono mt-0.2 text-xs">
+                        <p className="font-bold text-slate-800 font-mono mt-0.5 text-xs">
                           {formatCurrency(fin.beginningInventory)}
                         </p>
                       </div>
                       <div className="bg-slate-50 p-2 rounded border border-slate-200">
                         <span className="text-[10px] text-slate-500">総仕入原価 (決済済)</span>
-                        <p className="font-bold text-slate-900 font-mono mt-0.2 text-xs">
+                        <p className="font-bold text-slate-900 font-mono mt-0.5 text-xs">
                           {formatCurrency(fin.settledAcquisitionCost)}
                         </p>
                       </div>
                       <div className="bg-amber-50/70 p-2 rounded border border-amber-200">
                         <span className="text-[10px] text-amber-800">計上売上原価累計</span>
-                        <p className="font-bold text-amber-900 font-mono mt-0.2 text-xs">
+                        <p className="font-bold text-amber-900 font-mono mt-0.5 text-xs">
                           {formatCurrency(fin.totalCostOfGoodsSold)}
                         </p>
                       </div>
                       <div className="bg-emerald-50/70 p-2 rounded border border-emerald-200">
-                        <span className="text-[10px] text-emerald-800 font-bold">期末棚卸残高</span>
-                        <p className="font-bold text-emerald-900 font-mono mt-0.2 text-xs">
+                        <span className="text-[10px] text-emerald-800 font-bold">
+                          {isCustomDateMode ? '時点棚卸残高' : '期末棚卸残高'}
+                        </span>
+                        <p className="font-bold text-emerald-900 font-mono mt-0.5 text-xs">
                           {formatCurrency(fin.endingInventory)}
                         </p>
                       </div>
@@ -832,31 +1119,49 @@ export const InventoryReportView: React.FC<InventoryReportViewProps> = ({
 
                       {prop.sales && prop.sales.length > 0 ? (
                         <div className="space-y-1 pl-0.5">
-                          {prop.sales.map((sale, sIdx) => (
-                            <div
-                              key={sale.id}
-                              className="bg-white p-2 rounded border border-slate-200 text-slate-700"
-                            >
-                              <div className="flex items-center justify-between mb-0.5">
-                                <span className="font-bold text-slate-900 text-xs">
-                                  【売上#{sIdx + 1}】 {sale.buyerName} 様{' '}
-                                  {sale.partialSaleName ? `(${sale.partialSaleName})` : ''}
-                                </span>
-                                <span className="font-mono font-bold text-amber-700 text-xs">
-                                  計上原価: {formatCurrency(sale.costOfGoodsSold)}
-                                </span>
+                          {prop.sales.map((sale, sIdx) => {
+                            const hasSettlementDate = Boolean(
+                              sale.settlementDate && sale.settlementDate.trim()
+                            );
+                            const isAfterReferenceDate = Boolean(
+                              hasSettlementDate &&
+                                effectiveAsOfDate &&
+                                sale.settlementDate! > effectiveAsOfDate
+                            );
+                            const isSaleSettled = hasSettlementDate && !isAfterReferenceDate;
+                            return (
+                              <div
+                                key={sale.id}
+                                className="bg-white p-2 rounded border border-slate-200 text-slate-700"
+                              >
+                                <div className="flex items-center justify-between mb-0.5">
+                                  <span className="font-bold text-slate-900 text-xs">
+                                    【売上#{sIdx + 1}】 {sale.buyerName} 様{' '}
+                                    {sale.partialSaleName ? `(${sale.partialSaleName})` : ''}
+                                    {isAfterReferenceDate && (
+                                      <span className="ml-1 text-[10px] font-semibold text-indigo-700">
+                                        [決済: {sale.settlementDate}・基準日後]
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="font-mono font-bold text-amber-700 text-xs">
+                                    {isSaleSettled ? '計上原価' : '未控除原価'}:{' '}
+                                    {formatCurrency(sale.costOfGoodsSold)}
+                                  </span>
+                                </div>
+                                <p className="text-slate-600 text-[11px] leading-relaxed">
+                                  {sale.costCalculationNote ||
+                                    '売上原価の計算メモは未登録です（一括計上または手入力）。'}
+                                </p>
                               </div>
-                              <p className="text-slate-600 text-[11px] leading-relaxed">
-                                {sale.costCalculationNote ||
-                                  '売上原価の計算メモは未登録です（一括計上または手入力）。'}
-                              </p>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : (
                         <p className="text-slate-500 text-[11px]">
-                          現在未売却のため、決済済みの総仕入原価 {formatCurrency(fin.settledAcquisitionCost)}{' '}
-                          が全額期末棚卸高（仕掛品・商品）として計上されています。
+                          {isCustomDateMode
+                            ? `${displayReferenceDate}時点で未売却のため、決済済みの総仕入原価 ${formatCurrency(fin.settledAcquisitionCost)} が全額棚卸高（仕掛品・商品）として計上されています。`
+                            : `現在未売却のため、決済済みの総仕入原価 ${formatCurrency(fin.settledAcquisitionCost)} が全額期末棚卸高（仕掛品・商品）として計上されています。`}
                         </p>
                       )}
 

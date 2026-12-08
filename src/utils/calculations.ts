@@ -309,12 +309,14 @@ export function getManualOpeningInventoryCost(property: Property): number {
 
 /**
  * 物件のステータスを自動判定
+ * @param asOfDate 指定日時点（YYYY-MM-DD）で判定する場合に指定。指定日以前の決済・支払のみを対象とする。
  */
 export function determinePropertyStatus(
   property: Property,
-  fy?: FiscalYear
+  fy?: FiscalYear,
+  asOfDate?: string
 ): { status: PropertyStatus; label: string } {
-  if (property.statusOverride) {
+  if (!asOfDate && property.statusOverride) {
     return {
       status: property.statusOverride,
       label: getStatusLabel(property.statusOverride),
@@ -323,6 +325,9 @@ export function determinePropertyStatus(
 
   const isSettledAsOfPeriodEnd = (dateStr?: string | null): boolean => {
     if (!dateStr || !dateStr.trim()) return false;
+    if (asOfDate) {
+      return dateStr <= asOfDate;
+    }
     if (fy && fy.isClosed) {
       return dateStr <= fy.endDate;
     }
@@ -356,7 +361,11 @@ export function determinePropertyStatus(
     .filter(c => isSettledAsOfPeriodEnd(c.paymentDate))
     .reduce((acc, c) => acc + (c.amount || 0), 0);
 
-  const manualOpeningCost = getManualOpeningInventoryCost(property);
+  const rawManualOpeningCost = getManualOpeningInventoryCost(property);
+  const manualOpeningCost =
+    asOfDate && property.settlementDate && property.settlementDate > asOfDate
+      ? 0
+      : rawManualOpeningCost;
   const settledBaseCost = manualOpeningCost + settledPurchaseCost + settledIncidentalCost;
 
   const settledCOGS = settledSales.reduce((acc, s) => acc + (s.costOfGoodsSold || 0), 0);
@@ -533,12 +542,20 @@ export function getStatusBadgeClass(status: PropertyStatus): { bg: string; text:
  * 物件の各種金額・当期取引金額・棚卸金額を精密計算
  * ※未決済の仕入金額（settlementDateが空）および未払の付随費用（paymentDateが空）は期末棚卸残高（endingInventory）には含めない。
  *   仕入本体が未決済であっても、支払済みの付随費用（paymentDate入力済）がある場合は期末棚卸残高に含める。
+ * @param asOfDate 指定日時点（YYYY-MM-DD）で棚卸高を算出する場合に指定。指定日以前の決済・支払のみを対象とする。
  */
-export function calculatePropertyFinancials(property: Property, fy: FiscalYear): PropertyFinancials {
-  const { status, label } = determinePropertyStatus(property, fy);
+export function calculatePropertyFinancials(
+  property: Property,
+  fy: FiscalYear,
+  asOfDate?: string
+): PropertyFinancials {
+  const { status, label } = determinePropertyStatus(property, fy, asOfDate);
 
   const isSettledAsOfPeriodEnd = (dateStr?: string | null): boolean => {
     if (!dateStr || !dateStr.trim()) return false;
+    if (asOfDate) {
+      return dateStr <= asOfDate;
+    }
     if (fy.isClosed) {
       return dateStr <= fy.endDate;
     }
@@ -568,7 +585,11 @@ export function calculatePropertyFinancials(property: Property, fy: FiscalYear):
   );
 
   // 手動設定された期首繰越原価 (仕入レコードや付随費用と重複しない純粋な初期残高のみ)
-  const manualOpeningCost = getManualOpeningInventoryCost(property);
+  const rawManualOpeningCost = getManualOpeningInventoryCost(property);
+  const manualOpeningCost =
+    asOfDate && property.settlementDate && property.settlementDate > asOfDate
+      ? 0
+      : rawManualOpeningCost;
 
   // 総仕入原価 [未決済・未払含む全体]
   const totalAcquisitionCost = manualOpeningCost + purchaseBaseTotal + incidentalCostsTotal;
@@ -653,15 +674,22 @@ export function calculatePropertyFinancials(property: Property, fy: FiscalYear):
       priorAcquisitionCost - priorCOGSTotal <= 0) ||
     isPropertySoldInPriorPeriod(property, fy);
 
-  const beginningInventory = isSoldOutBeforePeriod
-    ? 0
-    : Math.max(0, priorAcquisitionCost - priorCOGSTotal);
-
-  // 現在の期末棚卸残高 (前期以前に完売済または当期完売時は0、それ以外は決済済仕入原価から決済済計上売上原価を控除した残高)
-  const endingInventory =
-    status === 'sold_out' || isSoldOutBeforePeriod
+  const isBeforeCurrentFYStart = Boolean(asOfDate && asOfDate < fy.startDate);
+  const beginningInventory =
+    isBeforeCurrentFYStart || isSoldOutBeforePeriod
       ? 0
-      : Math.max(0, settledAcquisitionCost - settledCostOfGoodsSold);
+      : Math.max(0, priorAcquisitionCost - priorCOGSTotal);
+
+  // 基準日時点の棚卸残高
+  // - 指定日(asOfDate)が当期開始日より前の場合は、その指定日時点での完売判定(status === 'sold_out')のみを採用
+  // - 当期開始日以降または通常の期末集計時は、前期以前完売も含めて判定
+  const isSoldOutAsOfTarget = asOfDate
+    ? status === 'sold_out' || (!isBeforeCurrentFYStart && isSoldOutBeforePeriod)
+    : status === 'sold_out' || isSoldOutBeforePeriod;
+
+  const endingInventory = isSoldOutAsOfTarget
+    ? 0
+    : Math.max(0, settledAcquisitionCost - settledCostOfGoodsSold);
 
   // 粗利 (決済ベース)
   const grossProfit = settledSalesAmount - settledCostOfGoodsSold;
